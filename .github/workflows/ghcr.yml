@@ -1,0 +1,83 @@
+name: Build and publish Paper Search MCP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'paper_search_mcp/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'pyproject.toml'
+      - 'README.md'
+      - 'LICENSE'
+      - '.github/workflows/ghcr.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-paper-search-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository_owner == 'conradsheeran'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/conradsheeran/paper-search-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build linux/amd64 using upstream Dockerfile
+        run: |
+          docker build --platform linux/amd64 --pull \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$IMAGE:sha-$GITHUB_SHA" .
+      - name: Verify MCP handshake and search tool before publishing
+        run: |
+          set -euo pipefail
+          docker run -d --name paper-test --network none "$IMAGE:sha-$GITHUB_SHA" \
+            paper-search-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --path /mcp
+          trap 'docker logs --tail 60 paper-test' ERR
+          docker exec -i paper-test python - <<'PY'
+          import asyncio, socket, time
+          from mcp import ClientSession
+          from mcp.client.streamable_http import streamable_http_client
+
+          for attempt in range(60):
+              try:
+                  with socket.create_connection(('127.0.0.1', 8000), timeout=1):
+                      break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError('MCP did not start')
+
+          async def check():
+              async with streamable_http_client('http://127.0.0.1:8000/mcp') as (rx, tx, _):
+                  async with ClientSession(rx, tx) as client:
+                      await client.initialize()
+                      tools = (await client.list_tools()).tools
+                      if not any(t.name == 'search_papers' for t in tools):
+                          raise RuntimeError('Missing search_papers')
+                      print('MCP OK:', len(tools), 'tools')
+
+          asyncio.run(asyncio.wait_for(check(), timeout=30))
+          PY
+      - name: Publish tested image to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$ref"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")
+          echo "Pinned image: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          docker tag "$ref" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
